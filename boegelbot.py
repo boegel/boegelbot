@@ -40,6 +40,53 @@ MODE_TEST_PR = 'test_pr'
 # see https://github.com/easybuilders/easybuild-containers
 CONTAINER_BASE_URL = 'docker://ghcr.io/easybuilders'
 
+MAX_ERROR_VALUE_LEN = 200
+MAX_CMD_OUTPUT_LEN = 4000
+MAX_COMMENT_BODY_LEN = 60000
+CUSTOM_ARG_KEYS = ('CORE_CNT', 'EB_ARGS', 'EB_BRANCH', 'SLURM_ARGS')
+CUSTOM_ARG_LINE_PATTERN = re.compile(r'(?:^|[\s"\'])(?:%s)["\']?=' % '|'.join(CUSTOM_ARG_KEYS))
+
+
+def _truncate_text(text, max_len):
+    """Truncate text to at most max_len characters so GitHub comments stay bounded."""
+    if len(text) <= max_len:
+        return text
+    suffix = "... (truncated)"
+    if max_len <= len(suffix):
+        return text[:max_len]
+    return text[:max_len - len(suffix)] + suffix
+
+
+def parse_pr_test_args(msg):
+    """
+    Parse custom arguments (CORE_CNT, EB_ARGS, EB_BRANCH, SLURM_ARGS) from a PR test comment.
+    Returns a dict of template overrides, or raises ValueError on invalid input.
+    """
+    overrides = {}
+    for line in msg.splitlines():
+        if not CUSTOM_ARG_LINE_PATTERN.search(line):
+            continue
+
+        try:
+            line_items = shlex.split(line)
+        except ValueError as err:
+            raise ValueError("I couldn't parse the custom arguments: %s" % err)
+
+        for item in line_items:
+            for key in CUSTOM_ARG_KEYS:
+                if item.startswith(key + '='):
+                    _, value = item.split('=', 1)
+                    stripped_value = value.lstrip('"').rstrip('"')
+                    if key == 'CORE_CNT' and not re.fullmatch(r'0*[1-9][0-9]*', stripped_value):
+                        raise ValueError(
+                            "Invalid CORE_CNT value '%s'. Please specify a positive integer."
+                            % _truncate_text(stripped_value, MAX_ERROR_VALUE_LEN)
+                        )
+                    overrides[key.lower()] = '"%s"' % stripped_value
+                    break
+
+    return overrides
+
 
 def error(msg):
     """Print error message and exit."""
@@ -571,35 +618,67 @@ def process_notifications(notifications, github, github_user, github_account, re
                             })
 
                         # check whether custom arguments for 'eb' or submit command are specified
-                        for item in shlex.split(msg):
-                            for key in ['CORE_CNT', 'EB_ARGS', 'EB_BRANCH', 'SLURM_ARGS']:
-                                if item.startswith(key + '='):
-                                    _, value = item.split('=', 1)
-                                    tmpl_dict[key.lower()] = '"%s"' % value.lstrip('"').rstrip('"')
-                                    break
+                        try:
+                            tmpl_dict.update(parse_pr_test_args(msg))
+                        except ValueError as err:
+                            print_warning(str(err))
+                            reply_msg += '\n'.join([
+                                '',
+                                str(err),
+                                '',
+                                "The PR test command was not executed.",
+                            ])
+                        else:
+                            # check whether testing in a container image is requested
+                            in_container_pattern = "[Pp]lease test @.*%s in container (?P<container>.*)" % host
+                            in_container_regex = re.compile(in_container_pattern, re.M)
+                            container_match = in_container_regex.search(msg)
+                            if container_match:
+                                tmpl_dict['container'] = (
+                                    CONTAINER_BASE_URL + '/' + container_match.group('container').strip()
+                                )
 
-                        # check whether testing in a container image is requested
-                        in_container_pattern = "[Pp]lease test @.*%s in container (?P<container>.*)" % host
-                        in_container_regex = re.compile(in_container_pattern, re.M)
-                        res = in_container_regex.search(msg)
-                        if res:
-                            tmpl_dict['container'] = CONTAINER_BASE_URL + '/' + res.group('container').strip()
+                            # run pr test command, check exit code and capture output
+                            cmd = pr_test_cmd % tmpl_dict
+                            try:
+                                (out, ec) = run_cmd(cmd, simple=False, log_ok=False)
+                            except EasyBuildError as err:
+                                out = str(err)
+                                ec = None
 
-                        # run pr test command, check exit code and capture output
-                        cmd = pr_test_cmd % tmpl_dict
-                        (out, ec) = run_cmd(cmd, simple=False)
+                            display_cmd = _truncate_text(cmd, MAX_CMD_OUTPUT_LEN)
+                            display_out = _truncate_text(out.strip(), MAX_CMD_OUTPUT_LEN)
 
-                        reply_msg += '\n'.join([
-                            '',
-                            "PR test command '`%s`' executed!" % cmd,
-                            "* exit code: %s" % ec,
-                            "* output:",
-                            "```",
-                            out.strip(),
-                            "```",
-                            '',
-                            "Test results coming soon (I hope)...",
-                        ])
+                            if ec is None:
+                                reply_lines = [
+                                    '',
+                                    "An error occurred while running PR test command '`%s`'!" % display_cmd,
+                                    "* error:",
+                                    "```",
+                                    display_out,
+                                    "```",
+                                    '',
+                                    "No test results will be reported...",
+                                ]
+                            else:
+                                reply_lines = [
+                                    '',
+                                    "PR test command '`%s`' executed!" % display_cmd,
+                                    "* exit code: %s" % ec,
+                                    "* output:",
+                                    "```",
+                                    display_out,
+                                    "```",
+                                    '',
+                                ]
+                                if ec == 0:
+                                    reply_lines.append("Test results coming soon (I hope)...")
+                                else:
+                                    reply_lines.append(
+                                        "PR test command failed (non-zero exit code), "
+                                        "so no test results will be reported..."
+                                    )
+                            reply_msg += '\n'.join(reply_lines)
 
                     else:
                         reply_msg = "Got message \"%s\", but I don't know what to do with it, sorry..." % msg
@@ -607,6 +686,7 @@ def process_notifications(notifications, github, github_user, github_account, re
                     # always include 'details' part than includes a check string
                     # which includes the ID of the comment we're reacting to,
                     # so we can avoid re-processing the same comment again...
+                    reply_msg = _truncate_text(reply_msg, MAX_COMMENT_BODY_LEN)
                     reply_msg += '\n'.join([
                         '',
                         '',

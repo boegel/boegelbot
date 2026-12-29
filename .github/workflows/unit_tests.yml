@@ -31,3 +31,6 @@ jobs:
       run: |
         cd app
         PYTHONPATH=$PWD pytest test/testapp.py
+    - name: Run boegelbot unit tests
+      run: |
+        PYTHONPATH=$PWD pytest test/test_boegelbot.py
